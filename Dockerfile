@@ -18,7 +18,6 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/dist ./dist
 
 RUN mkdir -p /app/data /app/sessions
-VOLUME ["/app/data", "/app/sessions"]
 
 EXPOSE 3000
 CMD ["node", "dist/index.js"]
