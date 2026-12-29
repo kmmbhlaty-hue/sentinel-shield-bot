@@ -2,11 +2,22 @@ import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import { config } from "../config.js";
 import type { ProtectionEngine } from "../core/engine.js";
 import type { Store } from "../core/store.js";
-import type { LogEntry } from "../core/types.js";
+import type { LogEntry, ToggleSettingKey } from "../core/types.js";
 import { logger } from "../logger.js";
 import type { WhatsAppAdapter } from "./whatsapp.js";
 
-type ToggleKey = "antiCrash" | "antiSpam" | "antiCall" | "antiLink" | "antiForward";
+const TOGGLE_KEYS: ToggleSettingKey[] = [
+  "antiCrash",
+  "antiSpam",
+  "antiMediaFlood",
+  "antiCall",
+  "antiLink",
+  "antiForward",
+  "antiRaid",
+  "antiFakeNumber",
+  "antiDelete",
+  "autoBlacklistOnCrash",
+];
 
 export class TelegramAdapter {
   private bot: Bot | null = null;
@@ -78,10 +89,17 @@ export class TelegramAdapter {
       .text(`${mark(s.antiCrash)} Anti-Crash`, "toggle:antiCrash")
       .text(`${mark(s.antiSpam)} Anti-Spam`, "toggle:antiSpam")
       .row()
-      .text(`${mark(s.antiCall)} Anti-Call (WA)`, "toggle:antiCall")
-      .text(`${mark(s.antiLink)} Anti-Link`, "toggle:antiLink")
+      .text(`${mark(s.antiMediaFlood)} Anti-Sticker`, "toggle:antiMediaFlood")
+      .text(`${mark(s.antiCall)} Anti-Call`, "toggle:antiCall")
       .row()
+      .text(`${mark(s.antiLink)} Anti-Link`, "toggle:antiLink")
       .text(`${mark(s.antiForward)} Anti-Forward`, "toggle:antiForward")
+      .row()
+      .text(`${mark(s.antiRaid)} Anti-Raid`, "toggle:antiRaid")
+      .text(`${mark(s.antiFakeNumber)} Anti-Fake`, "toggle:antiFakeNumber")
+      .row()
+      .text(`${mark(s.antiDelete)} Anti-Delete`, "toggle:antiDelete")
+      .text(`${mark(s.autoBlacklistOnCrash)} Auto-Ban`, "toggle:autoBlacklistOnCrash")
       .row()
       .text("📊 الحالة", "menu:status")
       .text("📜 السجل", "menu:logs");
@@ -91,39 +109,38 @@ export class TelegramAdapter {
     const stats = this.store.getStats();
     const wa = this.whatsapp.getStatus();
     const s = this.store.getSettings();
-    const onOff = (v: boolean) => (v ? "مفعل ✅" : "معطل ❌");
+    const onOff = (v: boolean) => (v ? "✅" : "❌");
 
     return [
-      "🛡️ Sentinel Shield — الحالة المباشرة",
+      "🛡️ Sentinel Shield V2 — أقصى حماية",
       "",
       `• تليجرام: ${this.status === "running" ? "متصل ✅" : this.status}`,
       `• واتساب: ${wa.status === "open" ? "متصل ✅" : wa.status}`,
       "",
-      "⚙️ الإعدادات:",
-      `• Anti-Crash: ${onOff(s.antiCrash)}`,
-      `• Anti-Spam: ${onOff(s.antiSpam)}`,
-      `• Anti-Call: ${onOff(s.antiCall)}`,
-      `• Anti-Link: ${onOff(s.antiLink)}`,
-      `• Anti-Forward: ${onOff(s.antiForward)}`,
+      "⚙️ الأنظمة:",
+      `Crash ${onOff(s.antiCrash)} | Spam ${onOff(s.antiSpam)} | Sticker ${onOff(s.antiMediaFlood)}`,
+      `Call ${onOff(s.antiCall)} | Link ${onOff(s.antiLink)} | Forward ${onOff(s.antiForward)}`,
+      `Raid ${onOff(s.antiRaid)} | Fake ${onOff(s.antiFakeNumber)} | Delete ${onOff(s.antiDelete)}`,
+      `Auto-Blacklist on Crash: ${onOff(s.autoBlacklistOnCrash)}`,
       "",
       "📊 الإحصائيات:",
-      `• الرسائل المفحوصة: ${stats.totalChecked}`,
-      `• هجمات Crash: ${stats.blockedCrash}`,
-      `• السبام: ${stats.blockedSpam}`,
-      `• المكالمات المرفوضة: ${stats.blockedCalls}`,
-      `• الروابط المحذوفة: ${stats.blockedLinks}`,
-      `• المحظورون (Blacklist): ${this.store.getLists().blacklist.length}`,
+      `• المفحوصة: ${stats.totalChecked}`,
+      `• Crash: ${stats.blockedCrash} | Phishing: ${stats.blockedPhishing}`,
+      `• Spam: ${stats.blockedSpam} | Media: ${stats.blockedMediaFlood}`,
+      `• Calls: ${stats.blockedCalls} | Links: ${stats.blockedLinks}`,
+      `• Raids: ${stats.blockedRaids} | Fake#: ${stats.blockedFakeNumbers}`,
+      `• Blacklist: ${this.store.getLists().blacklist.length} | Words: ${s.blockedWords.length}`,
     ].join("\n");
   }
 
   private buildLogsText(): string {
-    const logs = this.store.getLogs(10);
+    const logs = this.store.getLogs(12);
     if (logs.length === 0) return "📜 لا توجد مخالفات مسجلة حتى الآن.";
     const lines = logs.map((l, i) => {
       const p = l.platform === "whatsapp" ? "WA" : "TG";
       return `${i + 1}. [${p}] ${l.type} → ${l.action} | ${l.userId}`;
     });
-    return ["📜 آخر 10 أحداث حماية:", "", ...lines].join("\n");
+    return ["📜 آخر 12 حدث حماية:", "", ...lines].join("\n");
   }
 
   public async start(): Promise<void> {
@@ -140,7 +157,6 @@ export class TelegramAdapter {
       logger.error({ err: err.error }, "Telegram bot error");
     });
 
-    // Admin commands
     bot.command(["start", "help"], async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) {
         await ctx.reply("🛡️ Sentinel Shield يعمل لحماية المجموعات.");
@@ -148,18 +164,25 @@ export class TelegramAdapter {
       }
       await ctx.reply(
         [
-          "🛡️ لوحة تحكم Sentinel Shield (مشترك واتساب + تليجرام)",
+          "🛡️ لوحة تحكم Sentinel Shield V2 (مشترك واتساب + تليجرام)",
           "",
-          "الأوامر:",
+          "الأوامر الأساسية:",
           "/status — الحالة والإحصائيات",
-          "/settings — تفعيل / إيقاف أنظمة الحماية",
-          "/logs — آخر 10 أحداث حماية",
-          "/ban <id> — إضافة للحظر المشترك (WA + TG)",
-          "/unban <id> — إزالة من الحظر المشترك",
-          "/whitelist <id> — إضافة للقائمة البيضاء",
-          "/unwhitelist <id> — إزالة من القائمة البيضاء",
-          "/wa_qr — عرض كود QR للواتساب",
-          "/wa_reconnect — إعادة اتصال الواتساب",
+          "/settings — تفعيل/تعطيل كل دروع الحماية",
+          "/logs — آخر 12 حدث حماية",
+          "/clearwarns — تصفير التحذيرات",
+          "",
+          "الحظر المشترك:",
+          "/ban <id> | /unban <id> | /blacklist",
+          "/whitelist <id> | /unwhitelist <id>",
+          "",
+          "الفلاتر الذكية:",
+          "/addword <كلمة> | /delword <كلمة> | /words",
+          "/allowlink <domain> | /denylink <domain> | /links",
+          "/fake_add <كود> | /fake_del <كود> | /fake",
+          "",
+          "الواتساب:",
+          "/wa_qr | /wa_reconnect",
         ].join("\n"),
         { reply_markup: this.buildSettingsKeyboard() },
       );
@@ -172,7 +195,7 @@ export class TelegramAdapter {
 
     bot.command("settings", async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) return;
-      await ctx.reply("⚙️ اضغط على أي زر للتبديل بين التفعيل والتعطيل:", {
+      await ctx.reply("⚙️ اضغط على أي درع لتفعيله أو تعطيله:", {
         reply_markup: this.buildSettingsKeyboard(),
       });
     });
@@ -182,13 +205,16 @@ export class TelegramAdapter {
       await ctx.reply(this.buildLogsText());
     });
 
+    bot.command("clearwarns", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const count = this.store.clearAllWarnings();
+      await ctx.reply(`✅ تم تصفير تحذيرات ${count} مستخدم.`);
+    });
+
     bot.command("ban", async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) return;
       const target = ctx.match.trim();
-      if (!target) {
-        await ctx.reply("الاستخدام: /ban <رقم واتساب أو ID تليجرام>");
-        return;
-      }
+      if (!target) return void ctx.reply("الاستخدام: /ban <رقم واتساب أو ID تليجرام>");
       const added = this.store.addBlacklist(target);
       await ctx.reply(added ? `✅ تمت إضافة ${target} إلى الحظر المشترك.` : `ℹ️ ${target} موجود بالفعل.`);
     });
@@ -196,19 +222,23 @@ export class TelegramAdapter {
     bot.command("unban", async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) return;
       const target = ctx.match.trim();
-      if (!target) {
-        await ctx.reply("الاستخدام: /unban <رقم أو ID>");
-        return;
-      }
+      if (!target) return void ctx.reply("الاستخدام: /unban <رقم أو ID>");
       const removed = this.store.removeBlacklist(target);
       await ctx.reply(removed ? `✅ تمت إزالة ${target} من الحظر.` : `ℹ️ ${target} غير موجود.`);
+    });
+
+    bot.command("blacklist", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const list = this.store.getLists().blacklist;
+      await ctx.reply(list.length ? `🚫 القائمة السوداء (${list.length}):\n${list.join("\n")}` : "القائمة السوداء فارغة.");
     });
 
     bot.command("whitelist", async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) return;
       const target = ctx.match.trim();
       if (!target) {
-        await ctx.reply("الاستخدام: /whitelist <رقم أو ID>");
+        const list = this.store.getLists().whitelist;
+        await ctx.reply(list.length ? `✅ القائمة البيضاء (${list.length}):\n${list.join("\n")}` : "القائمة البيضاء فارغة.");
         return;
       }
       const added = this.store.addWhitelist(target);
@@ -218,12 +248,80 @@ export class TelegramAdapter {
     bot.command("unwhitelist", async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) return;
       const target = ctx.match.trim();
-      if (!target) {
-        await ctx.reply("الاستخدام: /unwhitelist <رقم أو ID>");
-        return;
-      }
+      if (!target) return void ctx.reply("الاستخدام: /unwhitelist <رقم أو ID>");
       const removed = this.store.removeWhitelist(target);
       await ctx.reply(removed ? `✅ تمت إزالة ${target} من القائمة البيضاء.` : `ℹ️ ${target} غير موجود.`);
+    });
+
+    // Blocked words management
+    bot.command("addword", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const word = ctx.match.trim();
+      if (!word) return void ctx.reply("الاستخدام: /addword <كلمة>");
+      const ok = this.store.addBlockedWord(word);
+      await ctx.reply(ok ? `✅ تم حظر الكلمة: ${word}` : "ℹ️ الكلمة محظورة بالفعل.");
+    });
+
+    bot.command("delword", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const word = ctx.match.trim();
+      if (!word) return void ctx.reply("الاستخدام: /delword <كلمة>");
+      const ok = this.store.removeBlockedWord(word);
+      await ctx.reply(ok ? `✅ تم حذف الكلمة: ${word}` : "ℹ️ الكلمة غير موجودة.");
+    });
+
+    bot.command("words", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const list = this.store.getSettings().blockedWords;
+      await ctx.reply(list.length ? `🤬 الكلمات المحظورة:\n${list.join("، ")}` : "لا توجد كلمات محظورة حالياً.");
+    });
+
+    // Allowed links management
+    bot.command("allowlink", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const domain = ctx.match.trim();
+      if (!domain) return void ctx.reply("الاستخدام: /allowlink <domain.com>");
+      const ok = this.store.addAllowedLink(domain);
+      await ctx.reply(ok ? `✅ تم السماح بالدومين: ${domain}` : "ℹ️ الدومين موجود بالفعل.");
+    });
+
+    bot.command("denylink", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const domain = ctx.match.trim();
+      if (!domain) return void ctx.reply("الاستخدام: /denylink <domain.com>");
+      const ok = this.store.removeAllowedLink(domain);
+      await ctx.reply(ok ? `✅ تمت إزالة الدومين: ${domain}` : "ℹ️ الدومين غير موجود.");
+    });
+
+    bot.command("links", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const list = this.store.getSettings().linkWhitelist;
+      await ctx.reply(list.length ? `🔗 الروابط المسموحة:\n${list.join("\n")}` : "لا توجد روابط مسموحة.");
+    });
+
+    // Fake country prefixes management
+    bot.command("fake_add", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const prefix = ctx.match.trim();
+      if (!prefix) return void ctx.reply("الاستخدام: /fake_add <كود الدولة بدون + مثلاً 212>");
+      const ok = this.store.addFakePrefix(prefix);
+      await ctx.reply(ok ? `✅ تم حظر كود الدولة: +${prefix.replace(/\D/g, "")}` : "ℹ️ الكود موجود بالفعل.");
+    });
+
+    bot.command("fake_del", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const prefix = ctx.match.trim();
+      if (!prefix) return void ctx.reply("الاستخدام: /fake_del <كود الدولة>");
+      const ok = this.store.removeFakePrefix(prefix);
+      await ctx.reply(ok ? `✅ تمت إزالة كود الدولة: +${prefix.replace(/\D/g, "")}` : "ℹ️ الكود غير موجود.");
+    });
+
+    bot.command("fake", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const list = this.store.getSettings().fakeCountryPrefixes;
+      await ctx.reply(
+        list.length ? `🌐 أكواد الدول المحظورة:\n${list.map((p) => `+${p}`).join("، ")}` : "لا توجد أكواد محظورة.",
+      );
     });
 
     bot.command("wa_qr", async (ctx) => {
@@ -260,9 +358,8 @@ export class TelegramAdapter {
       const data = ctx.callbackQuery.data;
 
       if (data.startsWith("toggle:")) {
-        const key = data.slice("toggle:".length) as ToggleKey;
-        const allowed: ToggleKey[] = ["antiCrash", "antiSpam", "antiCall", "antiLink", "antiForward"];
-        if (allowed.includes(key)) {
+        const key = data.slice("toggle:".length) as ToggleSettingKey;
+        if (TOGGLE_KEYS.includes(key)) {
           const next = this.store.toggleSetting(key);
           await ctx.answerCallbackQuery({ text: `${key}: ${next ? "مفعل ✅" : "معطل ❌"}` });
           await ctx.editMessageReplyMarkup({ reply_markup: this.buildSettingsKeyboard() }).catch(() => {});
@@ -292,7 +389,6 @@ export class TelegramAdapter {
     this.status = "running";
     logger.info({ username: me.username }, "Telegram bot started");
 
-    // Start polling in the background without blocking startup
     bot.start({
       drop_pending_updates: true,
       onStart: () => {
@@ -311,7 +407,6 @@ export class TelegramAdapter {
     const text = msg.text ?? msg.caption ?? "";
     const isGroup = chat.type === "group" || chat.type === "supergroup";
 
-    // Ignore admin commands
     if (text.startsWith("/") && this.isAdmin(from.id)) return;
 
     let isAdminSender = this.isAdmin(from.id);
@@ -325,6 +420,13 @@ export class TelegramAdapter {
     }
 
     const isForwarded = Boolean("forward_origin" in msg && msg.forward_origin);
+    const isMedia = Boolean(
+      "sticker" in msg ||
+        "photo" in msg ||
+        "video" in msg ||
+        "animation" in msg ||
+        "document" in msg,
+    );
 
     const decision = this.engine.evaluate({
       platform: "telegram",
@@ -334,6 +436,7 @@ export class TelegramAdapter {
       isGroup,
       isAdminSender,
       isForwarded,
+      isMedia,
       text,
       rawLength: text.length,
       timestamp: Date.now(),
@@ -341,14 +444,12 @@ export class TelegramAdapter {
 
     if (decision.allowed) return;
 
-    // Delete offending message
     try {
       await ctx.deleteMessage();
     } catch (err) {
       logger.debug({ err, chatId: chat.id }, "Could not delete TG message (bot may lack admin rights)");
     }
 
-    // Apply enforcement in groups
     if (isGroup) {
       if (decision.action === "kick") {
         try {
