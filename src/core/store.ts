@@ -6,10 +6,11 @@ import type {
   ProtectionSettings,
   ProtectionStats,
   StoreSchema,
+  ToggleSettingKey,
   ViolationType,
 } from "./types.js";
 
-const MAX_LOGS = 150;
+const MAX_LOGS = 200;
 
 export class Store {
   private readonly filePath: string;
@@ -30,6 +31,7 @@ export class Store {
         ...defaultSettings,
         linkWhitelist: [...defaultSettings.linkWhitelist],
         blockedWords: [...defaultSettings.blockedWords],
+        fakeCountryPrefixes: [...defaultSettings.fakeCountryPrefixes],
       },
       blacklist: [],
       whitelist: [],
@@ -39,10 +41,14 @@ export class Store {
         totalChecked: 0,
         blockedCrash: 0,
         blockedSpam: 0,
+        blockedMediaFlood: 0,
         blockedCalls: 0,
         blockedLinks: 0,
+        blockedPhishing: 0,
         blockedForwards: 0,
         blockedWords: 0,
+        blockedRaids: 0,
+        blockedFakeNumbers: 0,
         blockedBlacklist: 0,
         startedAt: new Date().toISOString(),
       },
@@ -62,6 +68,8 @@ export class Store {
           ...(parsed.settings ?? {}),
           linkWhitelist: parsed.settings?.linkWhitelist ?? [...defaultSettings.linkWhitelist],
           blockedWords: parsed.settings?.blockedWords ?? [...defaultSettings.blockedWords],
+          fakeCountryPrefixes:
+            parsed.settings?.fakeCountryPrefixes ?? [...defaultSettings.fakeCountryPrefixes],
         },
         blacklist: Array.isArray(parsed.blacklist) ? parsed.blacklist : [],
         whitelist: Array.isArray(parsed.whitelist) ? parsed.whitelist : [],
@@ -71,10 +79,14 @@ export class Store {
           totalChecked: parsed.stats?.totalChecked ?? 0,
           blockedCrash: parsed.stats?.blockedCrash ?? 0,
           blockedSpam: parsed.stats?.blockedSpam ?? 0,
+          blockedMediaFlood: parsed.stats?.blockedMediaFlood ?? 0,
           blockedCalls: parsed.stats?.blockedCalls ?? 0,
           blockedLinks: parsed.stats?.blockedLinks ?? 0,
+          blockedPhishing: parsed.stats?.blockedPhishing ?? 0,
           blockedForwards: parsed.stats?.blockedForwards ?? 0,
           blockedWords: parsed.stats?.blockedWords ?? 0,
+          blockedRaids: parsed.stats?.blockedRaids ?? 0,
+          blockedFakeNumbers: parsed.stats?.blockedFakeNumbers ?? 0,
           blockedBlacklist: parsed.stats?.blockedBlacklist ?? 0,
           startedAt: parsed.stats?.startedAt ?? new Date().toISOString(),
         },
@@ -113,9 +125,7 @@ export class Store {
     return this.data.settings;
   }
 
-  public toggleSetting(
-    key: "antiCrash" | "antiSpam" | "antiCall" | "antiLink" | "antiForward",
-  ): boolean {
+  public toggleSetting(key: ToggleSettingKey): boolean {
     const next = !this.data.settings[key];
     this.data.settings[key] = next;
     this.scheduleSave();
@@ -182,6 +192,65 @@ export class Store {
     return false;
   }
 
+  public addBlockedWord(word: string): boolean {
+    const norm = word.trim().toLowerCase();
+    if (!norm || this.data.settings.blockedWords.includes(norm)) return false;
+    this.data.settings.blockedWords.push(norm);
+    this.scheduleSave();
+    return true;
+  }
+
+  public removeBlockedWord(word: string): boolean {
+    const norm = word.trim().toLowerCase();
+    const before = this.data.settings.blockedWords.length;
+    this.data.settings.blockedWords = this.data.settings.blockedWords.filter((w) => w !== norm);
+    if (this.data.settings.blockedWords.length !== before) {
+      this.scheduleSave();
+      return true;
+    }
+    return false;
+  }
+
+  public addAllowedLink(domain: string): boolean {
+    const norm = domain.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+    if (!norm || this.data.settings.linkWhitelist.includes(norm)) return false;
+    this.data.settings.linkWhitelist.push(norm);
+    this.scheduleSave();
+    return true;
+  }
+
+  public removeAllowedLink(domain: string): boolean {
+    const norm = domain.trim().toLowerCase();
+    const before = this.data.settings.linkWhitelist.length;
+    this.data.settings.linkWhitelist = this.data.settings.linkWhitelist.filter((d) => d !== norm);
+    if (this.data.settings.linkWhitelist.length !== before) {
+      this.scheduleSave();
+      return true;
+    }
+    return false;
+  }
+
+  public addFakePrefix(prefix: string): boolean {
+    const digits = prefix.replace(/\D/g, "");
+    if (!digits || this.data.settings.fakeCountryPrefixes.includes(digits)) return false;
+    this.data.settings.fakeCountryPrefixes.push(digits);
+    this.scheduleSave();
+    return true;
+  }
+
+  public removeFakePrefix(prefix: string): boolean {
+    const digits = prefix.replace(/\D/g, "");
+    const before = this.data.settings.fakeCountryPrefixes.length;
+    this.data.settings.fakeCountryPrefixes = this.data.settings.fakeCountryPrefixes.filter(
+      (p) => p !== digits,
+    );
+    if (this.data.settings.fakeCountryPrefixes.length !== before) {
+      this.scheduleSave();
+      return true;
+    }
+    return false;
+  }
+
   public getLists(): { blacklist: string[]; whitelist: string[] } {
     return {
       blacklist: [...this.data.blacklist],
@@ -203,6 +272,13 @@ export class Store {
     }
   }
 
+  public clearAllWarnings(): number {
+    const count = Object.keys(this.data.warnings).length;
+    this.data.warnings = {};
+    this.scheduleSave();
+    return count;
+  }
+
   public incrementChecked(): void {
     this.data.stats.totalChecked += 1;
     this.scheduleSave();
@@ -216,17 +292,29 @@ export class Store {
       case "spam":
         this.data.stats.blockedSpam += 1;
         break;
+      case "media_flood":
+        this.data.stats.blockedMediaFlood += 1;
+        break;
       case "call":
         this.data.stats.blockedCalls += 1;
         break;
       case "link":
         this.data.stats.blockedLinks += 1;
         break;
+      case "phishing":
+        this.data.stats.blockedPhishing += 1;
+        break;
       case "forward":
         this.data.stats.blockedForwards += 1;
         break;
       case "blocked_word":
         this.data.stats.blockedWords += 1;
+        break;
+      case "raid":
+        this.data.stats.blockedRaids += 1;
+        break;
+      case "fake_number":
+        this.data.stats.blockedFakeNumbers += 1;
         break;
       case "blacklist":
         this.data.stats.blockedBlacklist += 1;
