@@ -21,16 +21,19 @@ export interface WhatsAppHooks {
   onStatusChange?: (status: WhatsAppStatus) => void | Promise<void>;
 }
 
+const MAX_CACHE_ENTRIES = 500;
+
 export class WhatsAppAdapter {
   private sock: WASocket | null = null;
   private status: WhatsAppStatus = config.whatsapp.enabled ? "connecting" : "disabled";
-  private lastQr: string | null = null;
   private lastQrDataUrl: string | null = null;
   private lastPairingCode: string | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private stopping = false;
   private hooks: WhatsAppHooks = {};
+  // Small capped ring buffer for anti-delete (keeps Railway RAM usage tiny)
+  private readonly messageCache = new Map<string, { userId: string; chatId: string; text: string }>();
 
   constructor(
     private readonly store: Store,
@@ -54,6 +57,15 @@ export class WhatsAppAdapter {
   private setStatus(status: WhatsAppStatus): void {
     this.status = status;
     Promise.resolve(this.hooks.onStatusChange?.(status)).catch(() => {});
+  }
+
+  private cacheMessage(keyId: string | null | undefined, chatId: string, userId: string, text: string): void {
+    if (!keyId || !text) return;
+    if (this.messageCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = this.messageCache.keys().next().value;
+      if (oldestKey) this.messageCache.delete(oldestKey);
+    }
+    this.messageCache.set(keyId, { chatId, userId, text: text.slice(0, 300) });
   }
 
   public async start(): Promise<void> {
@@ -121,7 +133,7 @@ export class WhatsAppAdapter {
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
-      browser: ["SentinelShield", "Chrome", "1.0.0"],
+      browser: ["SentinelShield", "Chrome", "2.0.0"],
     });
 
     this.sock = sock;
@@ -148,7 +160,6 @@ export class WhatsAppAdapter {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        this.lastQr = qr;
         this.lastQrDataUrl = await QRCode.toDataURL(qr).catch(() => null);
         this.setStatus("qr");
         qrcodeTerminal.generate(qr, { small: true });
@@ -164,7 +175,6 @@ export class WhatsAppAdapter {
 
       if (connection === "open") {
         this.reconnectAttempts = 0;
-        this.lastQr = null;
         this.lastQrDataUrl = null;
         this.lastPairingCode = null;
         this.setStatus("open");
@@ -230,7 +240,40 @@ export class WhatsAppAdapter {
     });
 
     // ========================
-    // Message Protection Handler
+    // Anti-Raid & Anti-Fake Numbers Handler
+    // ========================
+    sock.ev.on("group-participants.update", async (update) => {
+      if (update.action !== "add") return;
+      const groupId = update.id;
+
+      for (const participant of update.participants) {
+        const digits = participant.split("@")[0]?.replace(/\D/g, "") ?? "";
+        if (config.whatsapp.ownerNumber && digits === config.whatsapp.ownerNumber) continue;
+
+        const result = this.engine.checkGroupJoin("whatsapp", groupId, digits || participant);
+        if (result.isFakeNumber || result.isRaid) {
+          try {
+            await sock.groupParticipantsUpdate(groupId, [participant], "remove");
+          } catch (err) {
+            logger.debug({ err, groupId, participant }, "Could not remove raid/fake member");
+          }
+        }
+        if (result.isRaid) {
+          // Lock group temporarily (admin-only messages) to stop the raid
+          try {
+            await sock.groupSettingUpdate(groupId, "announcement");
+            await sock.sendMessage(groupId, {
+              text: "🛡️ تم قفل المجموعة مؤقتاً بسبب اكتشاف هجوم Raid!",
+            });
+          } catch (err) {
+            logger.debug({ err, groupId }, "Could not lock group on raid");
+          }
+        }
+      }
+    });
+
+    // ========================
+    // Message Protection & Anti-Delete Handler
     // ========================
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
@@ -246,7 +289,34 @@ export class WhatsAppAdapter {
   private extractMessageMeta(msg: WAMessage) {
     const content = msg.message;
     if (!content) {
-      return { text: "", rawLength: 0, vcardCount: 0, mentionCount: 0, isForwarded: false };
+      return {
+        text: "",
+        rawLength: 0,
+        vcardCount: 0,
+        mentionCount: 0,
+        isForwarded: false,
+        isMedia: false,
+        mediaType: undefined,
+        hasStructuralAnomaly: false,
+        isRevoke: false,
+        revokedId: undefined as string | undefined,
+      };
+    }
+
+    // Detect protocol delete/revoke message
+    if (content.protocolMessage?.type === 0 && content.protocolMessage.key?.id) {
+      return {
+        text: "",
+        rawLength: 0,
+        vcardCount: 0,
+        mentionCount: 0,
+        isForwarded: false,
+        isMedia: false,
+        mediaType: undefined,
+        hasStructuralAnomaly: false,
+        isRevoke: true,
+        revokedId: content.protocolMessage.key.id,
+      };
     }
 
     const text =
@@ -257,6 +327,7 @@ export class WhatsAppAdapter {
       content.documentMessage?.caption ??
       content.buttonsResponseMessage?.selectedDisplayText ??
       content.listResponseMessage?.title ??
+      content.interactiveMessage?.body?.text ??
       "";
 
     const vcardCount =
@@ -266,19 +337,55 @@ export class WhatsAppAdapter {
       content.extendedTextMessage?.contextInfo ??
       content.imageMessage?.contextInfo ??
       content.videoMessage?.contextInfo ??
-      content.documentMessage?.contextInfo;
+      content.documentMessage?.contextInfo ??
+      content.stickerMessage?.contextInfo;
 
     const mentionCount = contextInfo?.mentionedJid?.length ?? 0;
     const isForwarded = Boolean(contextInfo?.isForwarded);
 
-    let rawLength = text.length;
-    try {
-      rawLength = Math.max(text.length, JSON.stringify(content).length > 15_000 ? 15_000 : text.length);
-    } catch {
-      rawLength = text.length;
+    let mediaType: "sticker" | "image" | "video" | "audio" | "document" | "other" | undefined;
+    if (content.stickerMessage) mediaType = "sticker";
+    else if (content.imageMessage) mediaType = "image";
+    else if (content.videoMessage) mediaType = "video";
+    else if (content.audioMessage) mediaType = "audio";
+    else if (content.documentMessage) mediaType = "document";
+
+    // Detect WhatsApp structural bug payloads (huge doc page count, NaN/huge location, massive buttons/list)
+    let hasStructuralAnomaly = false;
+    const docPages = content.documentMessage?.pageCount ?? 0;
+    if (docPages > 50_000 || docPages < 0) hasStructuralAnomaly = true;
+
+    const loc = content.locationMessage;
+    if (loc) {
+      const lat = loc.degreesLatitude ?? 0;
+      const lng = loc.degreesLongitude ?? 0;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        hasStructuralAnomaly = true;
+      }
     }
 
-    return { text, rawLength, vcardCount, mentionCount, isForwarded };
+    let rawLength = text.length;
+    try {
+      const serializedLen = JSON.stringify(content).length;
+      if (serializedLen > 25_000) {
+        rawLength = Math.max(text.length, serializedLen);
+      }
+    } catch {
+      hasStructuralAnomaly = true;
+    }
+
+    return {
+      text,
+      rawLength,
+      vcardCount,
+      mentionCount,
+      isForwarded,
+      isMedia: Boolean(mediaType),
+      mediaType,
+      hasStructuralAnomaly,
+      isRevoke: false,
+      revokedId: undefined as string | undefined,
+    };
   }
 
   private async handleMessage(sock: WASocket, msg: WAMessage): Promise<void> {
@@ -289,11 +396,29 @@ export class WhatsAppAdapter {
     const senderJid = isGroup ? msg.key.participant ?? "" : remoteJid;
     const senderDigits = senderJid.split("@")[0]?.replace(/\D/g, "") ?? "";
 
+    const meta = this.extractMessageMeta(msg);
+
+    // Anti-Delete handling
+    if (meta.isRevoke && meta.revokedId) {
+      if (this.store.getSettings().antiDelete) {
+        const cached = this.messageCache.get(meta.revokedId);
+        if (cached) {
+          this.messageCache.delete(meta.revokedId);
+          this.engine.recordDeletedMessage("whatsapp", remoteJid, cached.userId, cached.text);
+        }
+      }
+      return;
+    }
+
     if (config.whatsapp.ownerNumber && senderDigits === config.whatsapp.ownerNumber) {
       return;
     }
 
-    const meta = this.extractMessageMeta(msg);
+    // Cache text for anti-delete before enforcement
+    if (this.store.getSettings().antiDelete && meta.text) {
+      this.cacheMessage(msg.key.id, remoteJid, senderDigits || senderJid, meta.text);
+    }
+
     const decision = this.engine.evaluate({
       platform: "whatsapp",
       chatId: remoteJid,
@@ -301,16 +426,19 @@ export class WhatsAppAdapter {
       userName: msg.pushName ?? undefined,
       isGroup,
       isForwarded: meta.isForwarded,
+      isMedia: meta.isMedia,
+      mediaType: meta.mediaType,
       text: meta.text,
       rawLength: meta.rawLength,
       vcardCount: meta.vcardCount,
       mentionCount: meta.mentionCount,
+      hasStructuralAnomaly: meta.hasStructuralAnomaly,
       timestamp: Date.now(),
     });
 
     if (decision.allowed) return;
 
-    // 1. Always try to delete the offending message
+    // 1. Delete offending message
     try {
       await sock.sendMessage(remoteJid, { delete: msg.key });
     } catch (err) {
