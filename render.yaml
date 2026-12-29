@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: sentinel-shield-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: TELEGRAM_ENABLED
+        value: "true"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ADMIN_IDS
+        sync: false
+      - key: WHATSAPP_ENABLED
+        value: "true"
+      - key: WHATSAPP_PAIRING_PHONE
+        sync: false
+      - key: WHATSAPP_OWNER_NUMBER
+        sync: false
+      - key: DASHBOARD_TOKEN
+        generateValue: true
+      - key: ANTI_CRASH_ENABLED
+        value: "true"
+      - key: ANTI_SPAM_ENABLED
+        value: "true"
+      - key: ANTI_CALL_ENABLED
+        value: "true"
+      - key: ANTI_LINK_ENABLED
+        value: "true"
+      - key: CALL_ACTION
+        value: reject_and_block
