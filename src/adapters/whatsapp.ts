@@ -114,6 +114,77 @@ export class WhatsAppAdapter {
     this.setStatus("closed");
   }
 
+  public async createGroups(
+    count: number,
+    options?: {
+      titlePrefix?: string;
+      participants?: string[];
+      onProgress?: (done: number, failed: number, total: number) => void | Promise<void>;
+    },
+  ): Promise<{ created: number; failed: number; groupIds: string[]; errors: string[] }> {
+    const sock = this.sock;
+    if (!sock || this.status !== "open") {
+      throw new Error("الواتساب غير متصل حالياً.");
+    }
+
+    const total = Math.max(1, Math.min(5, Math.floor(count)));
+    const dateLabel = new Date().toISOString().slice(0, 10).replace(/-/g, "/");
+    const baseTitle = options?.titlePrefix?.trim() || `Sentinel Group ${dateLabel}`;
+    const participants = (options?.participants ?? [])
+      .map((p) => p.replace(/\D/g, ""))
+      .filter((p) => p.length >= 8)
+      .map((p) => `${p}@s.whatsapp.net`);
+
+    const groupIds: string[] = [];
+    const errors: string[] = [];
+    let created = 0;
+    let failed = 0;
+
+    for (let i = 1; i <= total; i++) {
+      const title = total > 1 ? `${baseTitle} #${i}` : baseTitle;
+      try {
+        const metadata = await sock.groupCreate(title, participants);
+        groupIds.push(metadata.id);
+
+        try {
+          await sock.groupUpdateDescription(
+            metadata.id,
+            `🛡️ Sentinel Shield — تم الإنشاء بتاريخ ${dateLabel}`,
+          );
+        } catch {
+          // Description update is optional
+        }
+
+        await sock.sendMessage(metadata.id, {
+          text: [
+            "🛡️ تم إنشاء المجموعة بنجاح",
+            `• الاسم: ${title}`,
+            `• التاريخ: ${dateLabel}`,
+            "• الحماية: Sentinel Shield",
+          ].join("\n"),
+        });
+
+        created += 1;
+      } catch (err) {
+        failed += 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`#${i}: ${msg}`);
+        logger.error({ err, index: i, title }, "Failed to create WhatsApp group");
+      }
+
+      if (options?.onProgress) {
+        await Promise.resolve(options.onProgress(created, failed, total)).catch(() => {});
+      }
+
+      if (i < total) {
+        // Safe delay to avoid WhatsApp rate limits / account restrictions
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+      }
+    }
+
+    return { created, failed, groupIds, errors };
+  }
+
   private async connect(): Promise<void> {
     this.setStatus("connecting");
     const { state, saveCreds } = await useMultiFileAuthState(config.sessionDir);
