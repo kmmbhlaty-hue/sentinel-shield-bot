@@ -214,6 +214,99 @@ export class WhatsAppAdapter {
     return { created, failed, groupIds, errors };
   }
 
+  public async listGroups(): Promise<
+    Array<{ id: string; subject: string; participantCount: number; createdAt: string }>
+  > {
+    const sock = this.sock;
+    if (!sock || this.status !== "open") {
+      throw new Error("الواتساب غير متصل حالياً.");
+    }
+
+    const groups = await sock.groupFetchAllParticipating();
+    return Object.values(groups)
+      .map((g) => ({
+        id: g.id,
+        subject: g.subject || "بدون اسم",
+        participantCount: g.participants?.length ?? 0,
+        createdAt: g.creation
+          ? new Date(g.creation * 1000).toISOString().slice(0, 10)
+          : "غير معروف",
+      }))
+      .sort((a, b) => b.participantCount - a.participantCount);
+  }
+
+  public async getGroupInviteLink(groupId: string): Promise<string> {
+    const sock = this.sock;
+    if (!sock || this.status !== "open") {
+      throw new Error("الواتساب غير متصل حالياً.");
+    }
+
+    const jid = groupId.includes("@") ? groupId.trim() : `${groupId.trim()}@g.us`;
+    const code = await sock.groupInviteCode(jid);
+    if (!code) {
+      throw new Error("تعذّر الحصول على رابط الدعوة (تأكد أن البوت مشرف).");
+    }
+    return `https://chat.whatsapp.com/${code}`;
+  }
+
+  public async addMembersToGroup(
+    groupId: string,
+    phoneNumbers: string[],
+    onProgress?: (done: number, total: number) => void | Promise<void>,
+  ): Promise<Array<{ phone: string; ok: boolean; status: string }>> {
+    const sock = this.sock;
+    if (!sock || this.status !== "open") {
+      throw new Error("الواتساب غير متصل حالياً.");
+    }
+
+    const jid = groupId.includes("@") ? groupId.trim() : `${groupId.trim()}@g.us`;
+    const cleaned = Array.from(
+      new Set(phoneNumbers.map((p) => p.replace(/\D/g, "")).filter((p) => p.length >= 8)),
+    ).slice(0, 5);
+
+    if (cleaned.length === 0) {
+      throw new Error("لم يتم العثور على أرقام صالحة (اكتب الرقم بالكود الدولي بدون +).");
+    }
+
+    const statusLabels: Record<string, string> = {
+      "200": "تمت الإضافة ✅",
+      "403": "خصوصية المستخدم تمنع الإضافة 🔒",
+      "404": "الرقم غير مسجل على واتساب ❌",
+      "408": "انتهت مهلة الطلب ⏱️",
+      "409": "موجود بالفعل في المجموعة ℹ️",
+    };
+
+    const results: Array<{ phone: string; ok: boolean; status: string }> = [];
+
+    for (let i = 0; i < cleaned.length; i++) {
+      const phone = cleaned[i];
+      const memberJid = `${phone}@s.whatsapp.net`;
+      try {
+        const res = await sock.groupParticipantsUpdate(jid, [memberJid], "add");
+        const code = String(res?.[0]?.status ?? "200");
+        results.push({
+          phone,
+          ok: code === "200",
+          status: statusLabels[code] ?? `حالة: ${code}`,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        results.push({ phone, ok: false, status: `فشل: ${msg}` });
+      }
+
+      if (onProgress) {
+        await Promise.resolve(onProgress(i + 1, cleaned.length)).catch(() => {});
+      }
+
+      if (i < cleaned.length - 1) {
+        // Safe delay between additions to protect the account
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+      }
+    }
+
+    return results;
+  }
+
   private async connect(): Promise<void> {
     this.setStatus("connecting");
     const { state, saveCreds } = await useMultiFileAuthState(config.sessionDir);
