@@ -182,7 +182,7 @@ export class TelegramAdapter {
           "/fake_add <كود> | /fake_del <كود> | /fake",
           "",
           "الواتساب:",
-          "/wa_qr | /wa_reconnect",
+          "/wa_qr | /wa_reconnect | /wa_reset",
           "/wa_group <عدد 1-5> [اسم] — إنشاء جروب واتساب محمي",
         ].join("\n"),
         { reply_markup: this.buildSettingsKeyboard() },
@@ -348,6 +348,12 @@ export class TelegramAdapter {
       if (!this.isAdmin(ctx.from?.id)) return;
       await ctx.reply("🔄 جارٍ إعادة اتصال الواتساب...");
       await this.whatsapp.reconnect();
+    });
+
+    bot.command("wa_reset", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      await ctx.reply("♻️ جارٍ مسح الجلسة القديمة وتوليد QR جديد...");
+      await this.whatsapp.resetSession();
     });
 
     bot.command("wa_group", async (ctx) => {
