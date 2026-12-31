@@ -184,6 +184,11 @@ export class TelegramAdapter {
           "الواتساب:",
           "/wa_qr | /wa_reconnect | /wa_reset",
           "/wa_group <عدد 1-5> [اسم] — إنشاء جروب واتساب محمي",
+          "",
+          "أدوات الجروبات (عربي + اختصار):",
+          "جروبات (ج) أو /wa_groups (/wg) — قائمة الجروبات وتاريخ إنشائها",
+          "رابط <id> (ر) أو /wa_invite (/wi) — رابط دعوة الجروب",
+          "اضف <id> <أرقام> (اض) أو /wa_add (/wa) — إضافة 1-5 أرقام بأمان",
         ].join("\n"),
         { reply_markup: this.buildSettingsKeyboard() },
       );
@@ -344,6 +349,21 @@ export class TelegramAdapter {
       }
     });
 
+    bot.command(["wa_groups", "wg"], async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      await this.handleListGroups(ctx);
+    });
+
+    bot.command(["wa_invite", "wi"], async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      await this.handleGroupInvite(ctx, ctx.match.trim());
+    });
+
+    bot.command(["wa_add", "wa"], async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      await this.handleAddMembers(ctx, ctx.match.trim());
+    });
+
     bot.command("wa_reconnect", async (ctx) => {
       if (!this.isAdmin(ctx.from?.id)) return;
       await ctx.reply("🔄 جارٍ إعادة اتصال الواتساب...");
@@ -474,6 +494,12 @@ export class TelegramAdapter {
 
     if (text.startsWith("/") && this.isAdmin(from.id)) return;
 
+    // Arabic admin commands & short aliases (with or without leading "/")
+    if (this.isAdmin(from.id) && text.trim()) {
+      const handled = await this.handleArabicAdminCommand(ctx, text.trim());
+      if (handled) return;
+    }
+
     let isAdminSender = this.isAdmin(from.id);
     if (!isAdminSender && isGroup) {
       try {
@@ -542,6 +568,114 @@ export class TelegramAdapter {
       } catch {
         // ignore
       }
+    }
+  }
+
+  private async handleArabicAdminCommand(ctx: Context, rawText: string): Promise<boolean> {
+    const parts = rawText.split(/\s+/);
+    const cmd = parts[0].replace(/^\//, "").toLowerCase();
+    const args = parts.slice(1).join(" ").trim();
+
+    if (cmd === "جروبات" || cmd === "ج") {
+      await this.handleListGroups(ctx);
+      return true;
+    }
+    if (cmd === "رابط" || cmd === "ر") {
+      await this.handleGroupInvite(ctx, args);
+      return true;
+    }
+    if (cmd === "اضف" || cmd === "أضف" || cmd === "اض") {
+      await this.handleAddMembers(ctx, args);
+      return true;
+    }
+    return false;
+  }
+
+  private async handleListGroups(ctx: Context): Promise<void> {
+    try {
+      const groups = await this.whatsapp.listGroups();
+      if (groups.length === 0) {
+        await ctx.reply("ℹ️ لا توجد جروبات واتساب على هذا الرقم حالياً.");
+        return;
+      }
+      const shown = groups.slice(0, 20);
+      const lines = shown.map(
+        (g, i) =>
+          `${i + 1}. ${g.subject}\n   👥 ${g.participantCount} | 📅 ${g.createdAt}\n   🆔 \`${g.id}\``,
+      );
+      const header = `📋 جروبات الواتساب (${groups.length}):`;
+      const footer =
+        groups.length > 20 ? `\n\nℹ️ تم عرض أول 20 جروب فقط من ${groups.length}.` : "";
+      await ctx.reply(`${header}\n\n${lines.join("\n\n")}${footer}`, {
+        parse_mode: "Markdown",
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.reply(`❌ ${msg}`);
+    }
+  }
+
+  private async handleGroupInvite(ctx: Context, args: string): Promise<void> {
+    const groupId = args.split(/\s+/)[0]?.trim();
+    if (!groupId) {
+      await ctx.reply("⚠️ الاستخدام:\n`رابط <groupId>` أو `ر <groupId>`\n(هات الـ ID من أمر: `جروبات`)", {
+        parse_mode: "Markdown",
+      });
+      return;
+    }
+    try {
+      const link = await this.whatsapp.getGroupInviteLink(groupId);
+      await ctx.reply(`🔗 رابط دعوة المجموعة:\n${link}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.reply(`❌ ${msg}`);
+    }
+  }
+
+  private async handleAddMembers(ctx: Context, args: string): Promise<void> {
+    const parts = args.split(/\s+/).filter(Boolean);
+    if (parts.length < 2) {
+      await ctx.reply(
+        [
+          "⚠️ الاستخدام:",
+          "`اضف <groupId> <رقم1,رقم2>` (أو الاختصار: `اض`)",
+          "مثال: `اضف 1203630xxxx@g.us 201012345678,201112345678`",
+          "الحد الأقصى: 5 أرقام في المرة (فاصل أمان 5 ثوانٍ).",
+        ].join("\n"),
+        { parse_mode: "Markdown" },
+      );
+      return;
+    }
+
+    const groupId = parts[0];
+    const phones = parts.slice(1).join(",").split(/[,\s]+/).filter(Boolean);
+    const count = Math.min(5, phones.length);
+    const statusMsg = await ctx.reply(`⏳ جاري محاولة إضافة ${count} رقم (فاصل أمان 5 ثوانٍ)...`);
+
+    try {
+      const results = await this.whatsapp.addMembersToGroup(groupId, phones, async (done, total) => {
+        await ctx.api
+          .editMessageText(
+            statusMsg.chat.id,
+            statusMsg.message_id,
+            `⏳ جاري الإضافة... (${done}/${total})`,
+          )
+          .catch(() => {});
+      });
+
+      const lines = results.map((r) => `• ${r.phone}: ${r.status}`);
+      await ctx.api
+        .editMessageText(
+          statusMsg.chat.id,
+          statusMsg.message_id,
+          ["✅ نتيجة إضافة الأعضاء:", ...lines].join("\n"),
+        )
+        .catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.api
+        .editMessageText(statusMsg.chat.id, statusMsg.message_id, `❌ ${msg}`)
+        .catch(() => {});
     }
   }
 
