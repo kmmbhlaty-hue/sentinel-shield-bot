@@ -183,6 +183,7 @@ export class TelegramAdapter {
           "",
           "الواتساب:",
           "/wa_qr | /wa_reconnect",
+          "/wa_group <عدد 1-5> [اسم] — إنشاء جروب واتساب محمي",
         ].join("\n"),
         { reply_markup: this.buildSettingsKeyboard() },
       );
@@ -347,6 +348,64 @@ export class TelegramAdapter {
       if (!this.isAdmin(ctx.from?.id)) return;
       await ctx.reply("🔄 جارٍ إعادة اتصال الواتساب...");
       await this.whatsapp.reconnect();
+    });
+
+    bot.command("wa_group", async (ctx) => {
+      if (!this.isAdmin(ctx.from?.id)) return;
+      const raw = ctx.match.trim();
+      const parts = raw ? raw.split(/\s+/) : [];
+      const count = parts.length > 0 ? Number.parseInt(parts[0], 10) : 1;
+
+      if (!Number.isFinite(count) || count < 1 || count > 5) {
+        await ctx.reply(
+          "⚠️ الاستخدام: /wa_group <العدد من 1 إلى 5> [اسم المجموعة]\nمثال: /wa_group 2 جروب الحماية",
+        );
+        return;
+      }
+
+      const titlePrefix = parts.slice(1).join(" ").trim() || undefined;
+      const statusMsg = await ctx.reply(
+        `⏳ جاري إنشاء ${count} مجموعة واتساب (بفاصل أمان 5 ثوانٍ)...`,
+      );
+
+      try {
+        const result = await this.whatsapp.createGroups(count, {
+          titlePrefix,
+          participants: config.whatsapp.ownerNumber ? [config.whatsapp.ownerNumber] : [],
+          onProgress: async (done, failed, total) => {
+            const pct = Math.round(((done + failed) / total) * 100);
+            const text = [
+              "🛡️ جاري إنشاء مجموعات الواتساب...",
+              `• المطلوب: ${total}`,
+              `• تم الإنشاء: ${done}`,
+              `• فشل: ${failed}`,
+              `• التقدم: ${pct}%`,
+            ].join("\n");
+            await ctx.api
+              .editMessageText(statusMsg.chat.id, statusMsg.message_id, text)
+              .catch(() => {});
+          },
+        });
+
+        const finalLines = [
+          "🎉 انتهت عملية إنشاء المجموعات!",
+          `• المطلوب: ${count}`,
+          `• تم الإنشاء: ${result.created}`,
+          `• فشل: ${result.failed}`,
+        ];
+        if (result.errors.length > 0) {
+          finalLines.push("", "الأخطاء:", ...result.errors.slice(0, 3));
+        }
+
+        await ctx.api
+          .editMessageText(statusMsg.chat.id, statusMsg.message_id, finalLines.join("\n"))
+          .catch(() => {});
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await ctx.api
+          .editMessageText(statusMsg.chat.id, statusMsg.message_id, `❌ فشل: ${msg}`)
+          .catch(() => {});
+      }
     });
 
     // Inline button callbacks
