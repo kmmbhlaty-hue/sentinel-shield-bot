@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -96,6 +96,35 @@ export class WhatsAppAdapter {
     }
     this.sock = null;
     this.reconnectAttempts = 0;
+    await this.connect();
+  }
+
+  public async resetSession(): Promise<void> {
+    if (!config.whatsapp.enabled) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    try {
+      this.sock?.end(undefined);
+    } catch {
+      // ignore
+    }
+    this.sock = null;
+    this.lastQrDataUrl = null;
+    this.lastPairingCode = null;
+    this.reconnectAttempts = 0;
+
+    try {
+      if (existsSync(config.sessionDir)) {
+        rmSync(config.sessionDir, { recursive: true, force: true });
+      }
+      mkdirSync(config.sessionDir, { recursive: true });
+      logger.warn({ sessionDir: config.sessionDir }, "Cleared WhatsApp session directory for fresh QR login");
+    } catch (err) {
+      logger.error({ err }, "Failed to clear WhatsApp session directory");
+    }
+
     await this.connect();
   }
 
