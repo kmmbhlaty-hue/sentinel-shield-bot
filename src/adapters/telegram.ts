@@ -591,6 +591,10 @@ export class TelegramAdapter {
     return false;
   }
 
+  private escapeHtml(text: string): string {
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
   private async handleListGroups(ctx: Context): Promise<void> {
     try {
       const groups = await this.whatsapp.listGroups();
@@ -598,17 +602,27 @@ export class TelegramAdapter {
         await ctx.reply("ℹ️ لا توجد جروبات واتساب على هذا الرقم حالياً.");
         return;
       }
-      const shown = groups.slice(0, 20);
-      const lines = shown.map(
-        (g, i) =>
-          `${i + 1}. ${g.subject}\n   👥 ${g.participantCount} | 📅 ${g.createdAt}\n   🆔 \`${g.id}\``,
-      );
-      const header = `📋 جروبات الواتساب (${groups.length}):`;
-      const footer =
-        groups.length > 20 ? `\n\nℹ️ تم عرض أول 20 جروب فقط من ${groups.length}.` : "";
-      await ctx.reply(`${header}\n\n${lines.join("\n\n")}${footer}`, {
-        parse_mode: "Markdown",
-      });
+
+      const CHUNK_SIZE = 15;
+      const totalChunks = Math.ceil(groups.length / CHUNK_SIZE);
+
+      for (let c = 0; c < totalChunks; c++) {
+        const start = c * CHUNK_SIZE;
+        const slice = groups.slice(start, start + CHUNK_SIZE);
+        const lines = slice.map(
+          (g, idx) =>
+            `${start + idx + 1}. <b>${this.escapeHtml(g.subject)}</b>\n` +
+            `   👥 ${g.participantCount} | 📅 ${g.createdAt}\n` +
+            `   🆔 <code>${this.escapeHtml(g.id)}</code>`,
+        );
+        const header =
+          totalChunks > 1
+            ? `📋 جروبات الواتساب (${groups.length}) — جزء ${c + 1}/${totalChunks}:`
+            : `📋 جروبات الواتساب (${groups.length}):`;
+        await ctx.reply(`${header}\n\n${lines.join("\n\n")}`, {
+          parse_mode: "HTML",
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await ctx.reply(`❌ ${msg}`);
